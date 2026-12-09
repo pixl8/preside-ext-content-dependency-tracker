@@ -68,6 +68,8 @@ component {
 				objectNames        = structKeyArray( contentRecordIdMap );
 			}
 
+			logger.info( "Scan page size: #_getConfiguration().getScanPageSize()# records per query." );
+
 			_cacheContentRecordData();
 
 			var totalContentRecordChangeCounts = { inserted=0, updated=0, unchanged=0 };
@@ -143,7 +145,7 @@ component {
 					continue;
 				}
 				updated = _getContentRecordDao().updateData(
-					  filter          = "object_name = :object_name and (hidden is null or hidden = :hidden) and last_scan_process_id = :last_scan_process_id and not exists (select 1 from pobj_tracked_content_record_dependency d where d.content_record = tracked_content_record.id or d.dependent_content_record = tracked_content_record.id)"
+					  filter          = "object_name = :object_name and (hidden is null or hidden = :hidden) and last_scan_process_id = :last_scan_process_id and not exists (select 1 from pobj_tracked_content_record_dependency d where d.content_record = tracked_content_record.id) and not exists (select 1 from pobj_tracked_content_record_dependency d where d.dependent_content_record = tracked_content_record.id)"
 					, filterParams    = { object_name=objectName, last_scan_process_id=_getProcessId(), hidden=false }
 					, data            = { hidden=true }
 					, setDateModified = false
@@ -452,79 +454,138 @@ component {
 
 		labelField = ( len( labelField ) && labelFieldColumnExists ) ? labelField : idField;
 
-		var selectFields = [ "#idField# as id", "#labelField# as label" ];
-		var filter       = !_isFullProcessing() ? { "#idField#"=arguments.recordIds } : {};
-
-		var q = $getPresideObjectService().selectData(
-			  objectName   = arguments.objectName
-			, filter       = filter
-			, selectFields = selectFields
-			, useCache     = false
-			, timeout      = _getQueryTimeout()
-		);
-
+		var selectFields              = [ "#idField# as id", "#labelField# as label" ];
+		var pageSize                  = _getConfiguration().getScanPageSize();
+		var idSqlType                 = _getIdSqlType( objectName=arguments.objectName, idField=idField );
+		var q                         = "";
+		var pageIds                   = [];
+		var lastId                    = "";
+		var pageStart                 = 1;
+		var pageNumber                = 0;
+		var scannedCount              = 0;
+		var hasMorePages              = true;
 		var data                      = {};
 		var trackedContentRecordId    = 0;
 		var unchangedContentRecordIds = [];
+		var labelAndOrphanedMaps      = {};
+		var recordLabels              = {};
+		var orphanedMap               = {};
 
-		var labelAndOrphanedMaps = _getRecordLabelAndOrphanedMaps( objectName=arguments.objectName, recordIds=arguments.recordIds );
-		var recordLabels         = labelAndOrphanedMaps.labels;
-		var orphanedMap          = labelAndOrphanedMaps.orphaned;
+		// page through the records using a keyset (full scan) or slices of the flagged record ids (delta scan)
+		// so that only one page of records is ever held in memory
+		while ( hasMorePages ) {
+			pageIds = _getScanPageIds(
+				  objectName = arguments.objectName
+				, idField    = idField
+				, idSqlType  = idSqlType
+				, pageSize   = pageSize
+				, lastId     = lastId
+				, recordIds  = arguments.recordIds
+				, pageStart  = pageStart
+			);
+			pageNumber++;
 
-		loop query="q" {
-			data = {
-				  label                = hasCustomLabelGenerator ? $renderContent( renderer=customLabelGenerator, data=q.id ) : trim( q.label )
-				, orphaned             = false
-				, requires_scanning    = true
-				, last_scan_process_id = _getProcessId()
-				, last_scanned         = _getProcessTimestamp()
-			};
-
-			if ( isEmpty( data.label ) ) {
-				data.label = q.id;
+			if ( !arrayLen( pageIds ) ) {
+				break;
 			}
 
-			data.label = left( data.label, 400 );
+			q = $getPresideObjectService().selectData(
+				  objectName   = arguments.objectName
+				, filter       = { "#idField#"=pageIds }
+				, selectFields = selectFields
+				, useCache     = false
+				, timeout      = _getQueryTimeout()
+			);
 
-			if ( _mappedContentRecordExists( recordId=q.id, objectName=arguments.objectName ) ) {
-				trackedContentRecordId = _mapContentRecordId( recordId=q.id, objectName=arguments.objectName );
-				if ( orphanedMap[ trackedContentRecordId ] || ( recordLabels[ trackedContentRecordId ] != data.label ) ) {
-					_getContentRecordDao().updateData(
-						  data    = data
-						, filter  = { id=trackedContentRecordId }
+			if ( q.recordCount ) {
+				// page scoped cache: only the tracked records of this page are kept in memory (primed by the label/orphaned query)
+				_clearCachedContentRecordData();
+
+				labelAndOrphanedMaps = _getRecordLabelAndOrphanedMaps( objectName=arguments.objectName, recordIds=queryColumnData( q, "id" ) );
+				recordLabels         = labelAndOrphanedMaps.labels;
+				orphanedMap          = labelAndOrphanedMaps.orphaned;
+
+				loop query="q" {
+					data = {
+						  label                = hasCustomLabelGenerator ? $renderContent( renderer=customLabelGenerator, data=q.id ) : trim( q.label )
+						, orphaned             = false
+						, requires_scanning    = true
+						, last_scan_process_id = _getProcessId()
+						, last_scanned         = _getProcessTimestamp()
+					};
+
+					if ( isEmpty( data.label ) ) {
+						data.label = q.id;
+					}
+
+					data.label = left( data.label, 400 );
+
+					if ( _mappedContentRecordExists( recordId=q.id, objectName=arguments.objectName ) ) {
+						trackedContentRecordId = _mapContentRecordId( recordId=q.id, objectName=arguments.objectName );
+						if ( ( orphanedMap[ trackedContentRecordId ] ?: true ) || ( ( recordLabels[ trackedContentRecordId ] ?: "" ) != data.label ) ) {
+							_getContentRecordDao().updateData(
+								  data    = data
+								, filter  = { id=trackedContentRecordId }
+								, timeout = _getQueryTimeout()
+							);
+							counter.updated++;
+						}
+						else {
+							arrayAppend( unchangedContentRecordIds, trackedContentRecordId );
+						}
+					}
+					else {
+
+						data.object_name = arguments.objectName;
+						data.record_id   = q.id;
+						data.hidden	     = false;
+
+						trackedContentRecordId = _getContentRecordDao().insertData( data=data );
+						_addTrackedContentRecordId( q.id );
+						_addMappedContentRecordId( objectName=arguments.objectName, recordId=q.id, mappedId=trackedContentRecordId );
+						counter.inserted++;
+					}
+				}
+
+				// flush the unchanged ids once per page (never more than pageSize ids in the IN clause)
+				if ( arrayLen( unchangedContentRecordIds ) > 0 ) {
+					counter.unchanged += _getContentRecordDao().updateData(
+						  data    = {
+							  orphaned             = false
+							, requires_scanning    = true
+							, last_scan_process_id = _getProcessId()
+							, last_scanned         = _getProcessTimestamp()
+						}
+						, filter  = { id=unchangedContentRecordIds }
 						, timeout = _getQueryTimeout()
 					);
-					counter.updated++;
+					arrayClear( unchangedContentRecordIds );
 				}
-				else {
-					arrayAppend( unchangedContentRecordIds, trackedContentRecordId );
-				}
+
+				scannedCount += q.recordCount;
+			}
+
+			if ( !_advanceScanPage( pageIds=pageIds, pageSize=pageSize, lastId=lastId, pageStart=pageStart, recordIds=arguments.recordIds, objectName=arguments.objectName, logger=logger ) ) {
+				hasMorePages = false;
+			}
+			else if ( _isFullProcessing() ) {
+				lastId = pageIds[ arrayLen( pageIds ) ];
 			}
 			else {
+				pageStart += pageSize;
+			}
 
-				data.object_name = arguments.objectName;
-				data.record_id   = q.id;
-				data.hidden	     = false;
+			if ( pageNumber mod 10 == 0 ) {
+				logger.info( "Scanning of [#arguments.objectName#] records in progress (#scannedCount# records processed so far)..." );
+			}
 
-				trackedContentRecordId = _getContentRecordDao().insertData( data=data );
-				_addTrackedContentRecordId( q.id );
-				_addMappedContentRecordId( objectName=arguments.objectName, recordId=q.id, mappedId=trackedContentRecordId );
-				counter.inserted++;
+			if ( $isInterrupted() ) {
+				// the caller checks for the interruption right after this function returns and quits safely
+				break;
 			}
 		}
 
-		if ( arrayLen( unchangedContentRecordIds ) > 0 ) {
-			counter.unchanged = _getContentRecordDao().updateData(
-				  data   = {
-					  orphaned             = false
-					, requires_scanning    = true
-					, last_scan_process_id = _getProcessId()
-					, last_scanned         = _getProcessTimestamp()
-					, timeout              = _getQueryTimeout()
-				}
-				, filter = { id=unchangedContentRecordIds }
-			);
-		}
+		_clearCachedContentRecordData();
 
 		logger.info( "Scanning of [#arguments.objectName#] records completed (inserted: #counter.inserted#, updated: #counter.updated#, unchanged: #counter.unchanged#)" );
 
@@ -532,23 +593,26 @@ component {
 	}
 
 	private struct function _getRecordLabelAndOrphanedMaps( required string objectName, required array recordIds ) {
-		var filter = { object_name=arguments.objectName };
+		var result = { labels={}, orphaned={} };
 
-		if ( !_isFullProcessing() ) {
-			filter[ "record_id" ] = arguments.recordIds;
+		if ( !arrayLen( arguments.recordIds ) ) {
+			return result;
 		}
 
+		// always limited to the supplied (page of) record ids, never the whole table
 		var q = _getContentRecordDao().selectData(
-			  selectFields = [ "id", "label", "orphaned" ]
-			, filter       = filter
+			  selectFields = [ "id", "record_id", "label", "orphaned" ]
+			, filter       = { object_name=arguments.objectName, record_id=arguments.recordIds }
 			, timeout      = _getQueryTimeout()
 		);
-
-		var result = { labels={}, orphaned={} };
 
 		loop query="q" {
 			result.labels[ q.id ]   = q.label;
 			result.orphaned[ q.id ] = q.orphaned;
+
+			// primes the page scoped cache, so the mapping lookups of this page never hit the DB
+			_addTrackedContentRecordId( q.record_id );
+			_addMappedContentRecordId( objectName=arguments.objectName, recordId=q.record_id, mappedId=q.id );
 		}
 
 		return result;
@@ -592,66 +656,152 @@ component {
 			}
 		}
 
-		var q = $getPresideObjectService().selectData(
-			  objectName   = arguments.objectName
-			, selectFields = selectFields
-			, filter       = !_isFullProcessing() ? { "#idField#"=arguments.recordIds } : {}
-			, autoGroupBy  = true
-			, useCache     = false
-			, timeout      = _getQueryTimeout()
-		);
-
+		var pageSize                 = _getConfiguration().getScanPageSize();
+		var idSqlType                = _getIdSqlType( objectName=arguments.objectName, idField=idField );
+		var q                        = "";
+		var pageIds                  = [];
+		var sourceId                 = "";
+		var lastId                   = "";
+		var pageStart                = 1;
+		var pageNumber               = 0;
+		var scannedCount             = 0;
+		var hasMorePages             = true;
+		var pageRows                 = [];
+		var pageRow                  = {};
+		var reference                = {};
+		var pageRecordIds            = {};
 		var propName                 = "";
 		var propValue                = "";
+		var targetId                 = "";
 		var sourceRecordId           = "";
 		var relatedContentRecordIds  = [];
+		var relationTargetObject     = "";
 		var processedSourceRecordIds = [];
-		var upsertResult			 = {};
-		var counter                  = { inserted=0, updated=0, deleted=0 };
+		var upsertResult             = {};
 
-		loop query="q" {
-			if ( !_mappedContentRecordExists( recordId=q.id, objectName=arguments.objectName ) ) {
-				continue;
+		while ( hasMorePages ) {
+			pageIds = _getScanPageIds(
+				  objectName = arguments.objectName
+				, idField    = idField
+				, idSqlType  = idSqlType
+				, pageSize   = pageSize
+				, lastId     = lastId
+				, recordIds  = arguments.recordIds
+				, pageStart  = pageStart
+			);
+			pageNumber++;
+
+			if ( !arrayLen( pageIds ) ) {
+				break;
 			}
-			sourceRecordId = _mapContentRecordId( objectName=arguments.objectName, recordId=q.id );
-			if ( sourceRecordId == 0 ) {
-				continue;
-			}
-			for ( propName in props ) {
-				if ( arrayFindNoCase( skipProperties, propName ) ) {
-					continue;
-				}
-				propValue = queryGetCell( q, propName, q.currentRow );
-				if ( isEmpty( propValue ) ) {
-					continue;
-				}
-				if ( props[ propName ].isRelationship ) {
-					relatedContentRecordIds = [ propValue ];
-					relationTargetObject    = props[ propName ].relatedTo;
-					if ( props[ propName ].relationship == "many-to-many" ) {
-						relatedContentRecordIds = listToArray( propValue );
+
+			// the wide (text / GROUP_CONCAT) select is limited to the ids of this page, so a grouped query never has to group the rest of the table
+			q = $getPresideObjectService().selectData(
+				  objectName   = arguments.objectName
+				, selectFields = selectFields
+				, filter       = { "#idField#"=pageIds }
+				, autoGroupBy  = true
+				, useCache     = false
+				, timeout      = _getQueryTimeout()
+			);
+
+			// pass 1: collect the references of this page and every record id we need to resolve
+			pageRows      = [];
+			pageRecordIds = {};
+
+			loop query="q" {
+				sourceId = q[ idField ][ q.currentRow ];
+				pageRow  = { recordId=sourceId, references=[] };
+				pageRecordIds[ sourceId ] = true;
+
+				for ( propName in props ) {
+					if ( arrayFindNoCase( skipProperties, propName ) ) {
+						continue;
 					}
+					propValue = queryGetCell( q, propName, q.currentRow );
+					if ( isEmpty( propValue ) ) {
+						continue;
+					}
+					if ( props[ propName ].isRelationship ) {
+						relatedContentRecordIds = [ propValue ];
+						relationTargetObject    = props[ propName ].relatedTo;
+						if ( props[ propName ].relationship == "many-to-many" ) {
+							relatedContentRecordIds = listToArray( propValue );
+						}
+					}
+					else {
+						// soft references
+						relatedContentRecordIds = _findUuids( propValue );
+						relationTargetObject    = "";
+					}
+
+					for ( targetId in relatedContentRecordIds ) {
+						pageRecordIds[ targetId ] = true;
+					}
+
+					arrayAppend( pageRow.references, {
+						  propName        = propName
+						, targetRecordIds = relatedContentRecordIds
+						, objectName      = relationTargetObject
+					} );
 				}
-				else {
-					// soft references
-					relatedContentRecordIds = _findUuids( propValue );
-					relationTargetObject    = "";
-				}
-				upsertResult = _syncDependencies(
-					  sourceRecordId  = sourceRecordId
-					, targetRecordIds = relatedContentRecordIds
-					, objectName      = relationTargetObject
-					, fieldName       = propName
-				);
-				counter.updated  += upsertResult.updated;
-				counter.inserted += upsertResult.inserted;
+
+				arrayAppend( pageRows, pageRow );
 			}
-			arrayAppend( processedSourceRecordIds, sourceRecordId );
-			if ( arrayLen( processedSourceRecordIds ) > 100 ) {
-				counter.deleted += _deleteOrphanedDependencies( processedSourceRecordIds );
-				arrayClear( processedSourceRecordIds );
+
+			// bulk resolve source and target tracked record ids for the page (replaces one lookup query per record and reference)
+			_clearCachedContentRecordData();
+			_primeContentRecordCache( structKeyArray( pageRecordIds ) );
+
+			// pass 2: sync the dependencies of every record of this page
+			for ( pageRow in pageRows ) {
+				if ( !_mappedContentRecordExists( recordId=pageRow.recordId, objectName=arguments.objectName ) ) {
+					continue;
+				}
+				sourceRecordId = _mapContentRecordId( objectName=arguments.objectName, recordId=pageRow.recordId );
+				if ( sourceRecordId == 0 ) {
+					continue;
+				}
+				for ( reference in pageRow.references ) {
+					upsertResult = _syncDependencies(
+						  sourceRecordId  = sourceRecordId
+						, targetRecordIds = reference.targetRecordIds
+						, objectName      = reference.objectName
+						, fieldName       = reference.propName
+					);
+					counter.updated  += upsertResult.updated;
+					counter.inserted += upsertResult.inserted;
+				}
+				arrayAppend( processedSourceRecordIds, sourceRecordId );
+				if ( arrayLen( processedSourceRecordIds ) > 100 ) {
+					counter.deleted += _deleteOrphanedDependencies( processedSourceRecordIds );
+					arrayClear( processedSourceRecordIds );
+				}
+			}
+
+			scannedCount += q.recordCount;
+
+			if ( !_advanceScanPage( pageIds=pageIds, pageSize=pageSize, lastId=lastId, pageStart=pageStart, recordIds=arguments.recordIds, objectName=arguments.objectName, logger=logger ) ) {
+				hasMorePages = false;
+			}
+			else if ( _isFullProcessing() ) {
+				lastId = pageIds[ arrayLen( pageIds ) ];
+			}
+			else {
+				pageStart += pageSize;
+			}
+
+			if ( pageNumber mod 10 == 0 ) {
+				logger.info( "Processing of [#arguments.objectName#] content record dependencies in progress (#scannedCount# records processed so far)..." );
+			}
+
+			if ( $isInterrupted() ) {
+				// the caller checks for the interruption right after this function returns and quits safely
+				break;
 			}
 		}
+
+		_clearCachedContentRecordData();
 
 		if ( arrayLen( processedSourceRecordIds ) > 0 ) {
 			counter.deleted += _deleteOrphanedDependencies( processedSourceRecordIds );
@@ -770,7 +920,8 @@ component {
 
 		var foundInCache = _getTrackedContentRecordIds().contains( arguments.recordId );
 
-		if ( _cacheAllRecords() || foundInCache ) {
+		// the cache holds exactly the tracked records of the current page (see _primeContentRecordCache() and _getRecordLabelAndOrphanedMaps()), no need to ask the DB again
+		if ( _cacheAllRecords() || _softCachingOnly() || foundInCache ) {
 			return foundInCache;
 		}
 
@@ -854,7 +1005,8 @@ component {
 
 		var foundInCache = structKeyExists( _getMappedContentRecordIds(), arguments.objectName & "_" & arguments.recordId );
 
-		if ( _cacheAllRecords() || foundInCache ) {
+		// the cache holds exactly the tracked records of the current page (see _primeContentRecordCache() and _getRecordLabelAndOrphanedMaps()), no need to ask the DB again
+		if ( _cacheAllRecords() || _softCachingOnly() || foundInCache ) {
 			return foundInCache;
 		}
 
@@ -895,7 +1047,9 @@ component {
 	}
 
 	private void function _storeSoftRecordCacheEnabled( required boolean full ) {
-		_softRecordCacheEnabled = arguments.full ? _getConfiguration().isSoftRecordCacheInFullScanEnabled() : _getConfiguration().isSoftRecordCacheInDeltaScanEnabled();
+		// scans never cache all tracked records anymore (that is more than a million entries on large sites, and the delta scan
+		// would reload them every 5 minutes), they work with a page scoped cache instead - the soft record cache settings no longer apply
+		_softRecordCacheEnabled = true;
 	}
 
 	private array function _findUuids( required string content ) {
@@ -917,6 +1071,104 @@ component {
 		}
 
 		return result;
+	}
+
+	private array function _getScanPageIds(
+		  required string  objectName
+		, required string  idField
+		, required string  idSqlType
+		, required numeric pageSize
+		, required string  lastId
+		, required array   recordIds
+		, required numeric pageStart
+	) {
+		if ( !_isFullProcessing() ) {
+			var total = arrayLen( arguments.recordIds );
+
+			if ( arguments.pageStart > total ) {
+				return [];
+			}
+
+			return arraySlice( arguments.recordIds, arguments.pageStart, min( arguments.pageSize, total - arguments.pageStart + 1 ) );
+		}
+
+		// keyset paging on the primary key only (narrow, index only query): stable and does not get slower on later pages (unlike OFFSET)
+		var qualifiedIdField = "#arguments.objectName#.#arguments.idField#";
+		var selectArgs       = {
+			  objectName   = arguments.objectName
+			, selectFields = [ "#qualifiedIdField# as id" ]
+			, orderBy      = qualifiedIdField
+			, maxRows      = arguments.pageSize
+			, useCache     = false
+			, timeout      = _getQueryTimeout()
+		};
+
+		if ( len( arguments.lastId ) ) {
+			selectArgs.filter       = "#qualifiedIdField# > :scan_last_id";
+			selectArgs.filterParams = { scan_last_id={ value=arguments.lastId, type=arguments.idSqlType } };
+		}
+
+		return queryColumnData( $getPresideObjectService().selectData( argumentCollection=selectArgs ), "id" );
+	}
+
+	private boolean function _advanceScanPage(
+		  required array   pageIds
+		, required numeric pageSize
+		, required string  lastId
+		, required numeric pageStart
+		, required array   recordIds
+		, required string  objectName
+		,          any     logger
+	) {
+		if ( !_isFullProcessing() ) {
+			return ( arguments.pageStart + arguments.pageSize ) <= arrayLen( arguments.recordIds );
+		}
+
+		if ( arrayLen( arguments.pageIds ) < arguments.pageSize ) {
+			return false;
+		}
+
+		// safety net against an endless loop, should the keyset ever not move forward
+		if ( compare( toString( arguments.pageIds[ arrayLen( arguments.pageIds ) ] ), arguments.lastId ) == 0 ) {
+			arguments.logger.warn( "Paging of [#arguments.objectName#] did not advance beyond id [#arguments.lastId#], stopping this object." );
+			return false;
+		}
+
+		return true;
+	}
+
+	private string function _getIdSqlType( required string objectName, required string idField ) {
+		var dbType = "varchar";
+
+		try {
+			var prop = $getPresideObjectService().getObjectProperty( objectName=arguments.objectName, propertyName=arguments.idField );
+			dbType   = lCase( prop.dbType ?: "varchar" );
+		}
+		catch ( any e ) {
+			// fall back to varchar - MySQL still compares correctly, only less efficiently for numeric ids
+		}
+
+		return listFindNoCase( "bigint,int,integer,smallint,mediumint,tinyint", dbType ) ? "cf_sql_bigint" : "cf_sql_varchar";
+	}
+
+	private void function _primeContentRecordCache( required array recordIds ) {
+		// loads the tracked content records (of any object - the cache key includes the object name) for the supplied record ids in bulk
+		var chunkSize = 1000;
+		var total     = arrayLen( arguments.recordIds );
+		var records   = "";
+
+		for ( var i=1; i <= total; i += chunkSize ) {
+			records = _getContentRecordDao().selectData(
+				  selectFields = [ "id", "object_name", "record_id" ]
+				, filter       = { record_id=arraySlice( arguments.recordIds, i, min( chunkSize, total - i + 1 ) ) }
+				, timeout      = _getQueryTimeout()
+			);
+
+			loop query="records" {
+				_addTrackedContentRecordId( records.record_id );
+				_addMappedContentRecordId( objectName=records.object_name, recordId=records.record_id, mappedId=records.id );
+			}
+		}
 	}
 
 	private struct function _getBatchedScanningRequiredContentRecordMap( numeric batchSize=_getConfiguration().getDeltaScanningBatchSize() ) {

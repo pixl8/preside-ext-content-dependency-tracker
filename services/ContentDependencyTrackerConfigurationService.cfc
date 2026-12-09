@@ -60,6 +60,12 @@ component {
 		return ( isNumeric( setting ) && setting > 0 ) ? setting : 0;
 	}
 
+	public numeric function getScanPageSize() {
+		var setting = $getPresideSetting( "content-dependency-tracker", "scan_page_size" );
+
+		return ( isNumeric( setting ) && setting > 0 ) ? int( setting ) : 1000;
+	}
+
 	public array function getAllTrackableObjects() {
 		return _simpleLocalCache( "getAllTrackableObjects", function() {
 			var configuredObjects   = getTrackingEnabledObjects();
