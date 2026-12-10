@@ -11,7 +11,7 @@ jobs:
         run: |
           branch=${GITHUB_REF##*/}
           publish=false
-          if [[ "{{ env.event.name }}" != "pull_request" ]] ; then
+          if [[ "${{ github.event_name }}" != "pull_request" ]] ; then
             if [[ $branch == release-* ]] || [[ $branch == v* ]] ; then
               publish=true
             fi
@@ -64,9 +64,9 @@ jobs:
         if: "env.PUBLISH == 'true'"
         shell: bash
         run: |
-          cd assets
-          npm ci
-          npx grunt
+          cd assets &&
+          npm install &&
+          npx --no-install grunt &&
           rm -rf node_modules
 
       - name: Zip project
