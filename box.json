@@ -20,5 +20,14 @@
     ],
     "preside": {
         "minVersion": "10.24.0"
+    },
+    "devDependencies":{
+        "testbox":"4.2.1"
+    },
+    "installPaths":{
+        "testbox":"tests/testbox/"
+    },
+    "testbox":{
+        "runner":"http://127.0.0.1:5948/runTests.cfm"
     }
 }
